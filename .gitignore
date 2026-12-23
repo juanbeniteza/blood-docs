@@ -1,0 +1,8 @@
+.blood/
+/blood-docs
+.claude/
+tmp-docs/
+*.log
+*.tmp
+*.swp
+.DS_Store

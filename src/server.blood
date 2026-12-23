@@ -1,0 +1,112 @@
+/// The HTTP side: one `Exchange` for the UI, the JSON API and the event stream, and the `Ticker`
+/// that looks for changed files between requests.
+namespace blood_docs
+
+/// How often the docs folder is checked for changes.
+pub const TICK_MS: u64 = 150
+
+priv const CHANGES: str = "changes"
+
+priv const UI: u32 = 1
+priv const DOCS: u32 = 2
+priv const DOC: u32 = 3
+priv const SEARCH: u32 = 4
+priv const EVENTS: u32 = 5
+
+@derive(std.Json)
+pub struct DocItem { pub path: str, pub title: str, pub folder: str }
+
+@derive(std.Json)
+pub struct DocsReply { pub root: str, pub docs: Vec<DocItem> }
+
+@derive(std.Json)
+pub struct DocReply { pub path: str, pub title: str, pub html: str, pub outline: Vec<Heading> }
+
+@derive(std.Json)
+pub struct SearchReply { pub query: str, pub ms: f64, pub results: Vec<Match> }
+
+/// What an event carries: every path created, changed or removed since the previous one.
+@derive(std.Json)
+pub struct ChangeEvent { pub paths: Vec<str> }
+
+pub layer Viewer(move library: Library): http.Exchange, http.Ticker needs { std.sys.Fs, std.sys.Clock, http.SseHub } {
+    let store: std.sync.Shared<std.sync.Mutex<Library>> = std.sync.Shared.new_mutex(move library)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", UI)?
+        b.add(.Get, "/api/docs", DOCS)?
+        b.add(.Get, "/api/doc", DOC)?
+        b.add(.Get, "/api/search", SEARCH)?
+        b.add_stream(.Get, "/api/events", EVENTS)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(res) { return .Reply(res.into_json_error()) }
+        if req.route_id() == EVENTS {
+            let _ = http.SseHub.subscribe(meta.conn_id, CHANGES)
+            return .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: 15_000 } }
+        }
+        let reply = std.sync.Shared.with_mutex(store) { mut lib => answer(lib, req) }
+        .Reply(reply.with_header("Cache-Control", "no-store"))
+    }
+
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        let paths = std.sync.Shared.with_mutex(store) { mut lib => lib.refresh() }
+        if !paths.is_empty() {
+            let _ = http.SseHub.publish(CHANGES, http.SseFrame.data(std.json.encode(ChangeEvent { paths })))
+        }
+        .Continue
+    }
+}
+
+priv fn answer(lib: Library, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        match req.route_id() {
+            UI => http.Response.text(200, UI_HTML.clone()).with_content_type("text/html; charset=utf-8"),
+            DOCS => http.Response.json(200, list_docs(lib)),
+            DOC => doc_response(lib.root, query(req, "path")?),
+            _ => http.Response.json(200, search(lib, query(req, "q")?)),
+        }
+    } catch { http.Answered { answer } => answer.into_json_error() }
+}
+
+/// The decoded query field `name`, or a `400` answer when it is absent or malformed.
+priv fn query(req: http.Request, name: str) -> str fails { http.Answered } {
+    let raw = std.text.from_utf8_lossy(req.query())
+    http.query_str(http.Hit { index: 0, params: [], query: raw }, name)?
+}
+
+priv fn list_docs(lib: Library) -> DocsReply {
+    DocsReply {
+        root: std.path.file_name(lib.root) ?? lib.root.clone(),
+        docs: [DocItem { path: e.page.path.clone(), title: e.page.title.clone(), folder: e.page.folder.clone() } for e in lib.entries],
+    }
+}
+
+priv fn doc_response(root: str, rel: str) -> http.Response needs { std.sys.Fs } {
+    try {
+        let p = read_page(root, rel)?
+        http.Response.json(200, DocReply { path: p.path, title: p.title, html: p.html, outline: p.outline })
+    } catch {
+        Refused.BadPath => http.Response.error_json(400, "bad_path", "path must be a relative .md path without '..'"),
+        Refused.Outside => http.Response.error_json(403, "outside_root", "path leaves the docs folder"),
+        Refused.Missing => http.Response.error_json(404, "not_found", "no such doc"),
+    }
+}
+
+/// Searches every page and times it, title matches first. A blank query matches nothing.
+priv fn search(lib: Library, query: str) -> SearchReply needs { std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let wanted = query.trim()
+    let results: Vec<Match> = []
+    if !wanted.is_empty() {
+        for titled in [true, false] {
+            for e in lib.entries {
+                if e.page.is_titled(wanted) != titled { continue }
+                if e.page.find(wanted) is .Some(m) { results.push(m) }
+            }
+        }
+    }
+    let micros = (std.sys.Clock.now() - start) / 1000
+    SearchReply { query: wanted, ms: micros.to_f64() / 1000.0, results }
+}

@@ -1,0 +1,193 @@
+/// One Markdown file turned into what the viewer needs: HTML, an outline and searchable text.
+namespace blood_docs
+
+@derive(std.Json, std.Eq)
+pub struct Heading { pub level: u64, pub text: str, pub id: str }
+
+/// Where a heading starts inside [[Page.text]].
+priv struct Mark { priv at: u64, priv id: str }
+
+pub struct Page {
+    pub path: str,
+    pub title: str,
+    pub folder: str,
+    pub html: str,
+    pub outline: Vec<Heading>,
+    /// The page as plain text, with every run of whitespace folded to one space.
+    priv text: str,
+    /// `text` in lower case, always the same length so offsets agree.
+    priv folded: str,
+    priv marks: Vec<Mark>,
+}
+
+priv const SNIPPET_BEFORE: u64 = 48
+priv const SNIPPET_LEN: u64 = 170
+
+/// Renders `source`, the contents of the file at `path` (relative to the docs root).
+pub fn Page.render(path: str, source: str) -> Page {
+    let scan = HtmlScan { html: "", text: "", outline: [], marks: [], open: .None }
+    scan.run(md.to_html(source))
+    let file = std.path.file_name(path) ?? path.clone()
+    let title = file.strip_suffix(".md") ?? file.clone()
+    for h in scan.outline {
+        if h.level == 1 && !h.text.is_empty() {
+            title = h.text.clone()
+            break
+        }
+    }
+    Page {
+        path: path.clone(),
+        title,
+        folder: std.path.parent(path) ?? "",
+        html: scan.html.clone(),
+        outline: scan.outline.clone(),
+        folded: fold(scan.text),
+        text: scan.text.clone(),
+        marks: scan.marks.clone(),
+    }
+}
+
+/// Lower case without moving any offset; the few letters whose case changes their length stay.
+priv fn fold(text: str) -> str {
+    let lower = std.text.lower(text)
+    if lower.len() == text.len() { lower } else { std.text.ascii_lower_str(text) }
+}
+
+@derive(std.Json, std.Eq)
+pub struct Match { pub path: str, pub title: str, pub snippet: str, pub anchor: str }
+
+/// Whether the title contains `query`, ignoring case.
+pub fn Page.is_titled(p: Page, query: str) -> bool {
+    fold(p.title).contains(fold(query))
+}
+
+/// The first place `query` appears in the title or body, ignoring case.
+pub fn Page.find(p: Page, query: str) -> Option<Match> {
+    let needle = fold(query)
+    let at = p.folded.find(needle) ?? p.text.len()
+    if at == p.text.len() && !p.is_titled(query) { return .None }
+    let anchor = ""
+    if at < p.text.len() {
+        for m in p.marks {
+            if m.at > at { break }
+            anchor = m.id.clone()
+        }
+    } else {
+        at = 0
+    }
+    .Some(Match { path: p.path.clone(), title: p.title.clone(), snippet: snippet(p.text, at), anchor })
+}
+
+/// About [[SNIPPET_LEN]] bytes of `text` around `at`, cut at spaces where there are any.
+priv fn snippet(text: str, at: u64) -> str {
+    let from: u64 = 0
+    if at > SNIPPET_BEFORE {
+        let near = text.floor_char_boundary(at - SNIPPET_BEFORE)
+        let space = text.find_from(" ", near) ?? at
+        from = if space < at { space + 1 } else { near }
+    }
+    let to = text.len()
+    if to - from > SNIPPET_LEN { to = text.floor_char_boundary(from + SNIPPET_LEN) }
+    let body: view str = text[from..to]
+    let head = if from > 0 { "…" } else { "" }
+    let tail = if to < text.len() { "…" } else { "" }
+    "$head${body.trim()}$tail"
+}
+
+/// Reads the HTML `md` wrote. Raw HTML in the source is escaped by `md`, so every `<` here opens
+/// a tag of its own.
+priv struct HtmlScan {
+    priv html: str,
+    priv text: str,
+    priv outline: Vec<Heading>,
+    priv marks: Vec<Mark>,
+    /// The heading being read, with `text` still empty.
+    priv open: Option<Heading>,
+}
+
+priv fn HtmlScan.run(mut s: HtmlScan, src: str) {
+    let at: u64 = 0
+    while at < src.len() {
+        let next = src.find_from("<", at) ?? src.len()
+        s.add_text(src[at..next])
+        s.html.push(src[at..next])
+        if next == src.len() { break }
+        let end = src.find_from(">", next) ?? (src.len() - 1)
+        s.add_tag(src[next..end + 1])
+        at = end + 1
+    }
+}
+
+priv fn HtmlScan.add_text(mut s: HtmlScan, raw: str) {
+    let plain = raw.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
+    let from: u64 = 0
+    for i in 0..plain.len() {
+        if std.text.is_ascii_space(plain.byte(i)) {
+            s.text.push(plain[from..i])
+            s.add_space()
+            from = i + 1
+        }
+    }
+    s.text.push(plain[from..plain.len()])
+}
+
+priv fn HtmlScan.add_space(mut s: HtmlScan) {
+    if !s.text.is_empty() && !s.text.ends_with(" ") { s.text.push(" ") }
+}
+
+priv fn HtmlScan.add_tag(mut s: HtmlScan, tag: view str) {
+    let closing = tag.starts_with("</")
+    let name = tag_name(tag)
+    if !is_inline(name) { s.add_space() }
+    let .Some(level) = heading_level(name) else {
+        s.html.push(tag)
+        return
+    }
+    if closing {
+        s.html.push(tag)
+        s.close_heading()
+        return
+    }
+    let id = attr(tag, "id")
+    if id.is_empty() {
+        // `md` gives no id to a heading without ASCII letters or digits. `:` keeps ours unique.
+        id = "h:${s.outline.len() + 1}"
+        s.html.push("<$name id=\"$id\">")
+    } else {
+        s.html.push(tag)
+    }
+    s.marks.push(Mark { at: s.text.len(), id: id.clone() })
+    s.open = .Some(Heading { level, text: "", id })
+}
+
+priv fn HtmlScan.close_heading(mut s: HtmlScan) {
+    let .Some(h) = std.mem.replace(mut s.open, .None) else { return }
+    let from = s.text.len()
+    if s.marks.get_view(s.marks.len() - 1) is .Some(m) { from = m.at }
+    let words: view str = s.text[from..s.text.len()]
+    s.outline.push(Heading { level: h.level, text: words.trim(), id: h.id.clone() })
+}
+
+priv fn tag_name(tag: view str) -> str {
+    let from: u64 = if tag.starts_with("</") { 2 } else { 1 }
+    let to = std.text.find_byte_from(tag, from, { b => !std.text.is_ascii_alnum(b) }) ?? tag.len()
+    tag[from..to]
+}
+
+priv fn heading_level(name: str) -> Option<u64> {
+    if name.len() != 2 || name.byte(0) != 'h' || name.byte(1) < '1' || name.byte(1) > '6' { return .None }
+    .Some((name.byte(1) - '0').to_u64())
+}
+
+priv fn is_inline(name: str) -> bool {
+    name is "a" | "code" | "del" | "em" | "img" | "strong"
+}
+
+priv fn attr(tag: view str, name: str) -> str {
+    let open = " $name=\""
+    let at = tag.find(open) ?? tag.len()
+    if at == tag.len() { return "" }
+    let from = at + open.len()
+    let to = tag.find_from("\"", from) ?? from
+    tag[from..to]
+}

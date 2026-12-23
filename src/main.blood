@@ -1,0 +1,63 @@
+/// `blood-docs <docs-dir> [--port 8080]`: a local Markdown previewer.
+namespace blood_docs
+
+priv const USAGE: str = "usage: blood-docs <docs-dir> [--port 8080]"
+
+priv struct Args { priv dir: str, priv port: u16 }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let .Some(args) = parse_args(std.os.args()) else { return refuse(USAGE) }
+        try {
+            run(args)?
+            0
+        } catch {
+            std.sys.IoError { kind, path } => refuse("${reason(kind)}: $path"),
+            conflict => refuse("route table: $conflict"),
+        }
+    }
+}
+
+priv fn refuse(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("blood-docs: $message")
+    1
+}
+
+priv fn reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "no such docs folder",
+        .NotDir => "not a folder",
+        _ => "cannot serve",
+    }
+}
+
+priv fn parse_args(args: Vec<str>) -> Option<Args> {
+    let dir = ""
+    let port: u64 = 8080
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--port" {
+            port = std.num.parse_u64(args.get(i + 1) ?? "") ?? 0
+            i += 1
+        } else if dir.is_empty() && !args[i].starts_with("-") {
+            dir = args[i].clone()
+        } else {
+            return .None
+        }
+        i += 1
+    }
+    if dir.is_empty() || port == 0 || port > 65535 { return .None }
+    .Some(Args { dir, port: port.to_u16() })
+}
+
+priv fn run(args: Args) needs { std.sys.Host } fails { std.sys.IoError, http.RouteConflict } {
+    let library = Library.open(args.dir)?
+    let listener = try { http.listen_on(http.LOOPBACK, args.port)? } catch {
+        std.sys.IoError { kind, .. } => fail std.sys.IoError { kind, path: "port ${args.port} on 127.0.0.1" },
+    }
+    defer { std.sys.Net.close_quiet(move listener) }
+    std.sys.Stdio.write_out("blood-docs: http://127.0.0.1:${args.port}/\n")?
+    provide { http.SseHub.Memory(http.SseHubConfig {}), http.WorkerLane.None, http.PipeLane.None, Viewer(move library) } {
+        http.serve_exchange_on(listener, http.ServeOptions { tick_ms: .Some(TICK_MS) })?
+    }
+}

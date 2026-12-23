@@ -1,0 +1,155 @@
+/// In-process tests: no sockets, no network.
+namespace blood_docs
+
+priv const SAMPLES: str = "examples/docs"
+
+priv fn sample_library() -> Library needs { std.sys.Fs } fails { std.sys.IoError } {
+    Library.open(SAMPLES)?
+}
+
+test "markdown renders heading ids, code blocks and tables" {
+    let p = Page.render("a/b.md", "# Top & `x`\n\n## Part two\n\n```sh\nls <dir>\n```\n\n| K | V |\n|---|---|\n| a | b |\n")
+    assert p.title == "Top & x"
+    assert p.folder == "a"
+    assert p.html.contains("<h2 id=\"part-two\">Part two</h2>")
+    assert p.html.contains("<pre><code") && p.html.contains("ls &lt;dir&gt;")
+    assert p.html.contains("<table>") && p.html.contains("<th>K</th>") && p.html.contains("<td>b</td>")
+    assert p.outline[1] == Heading { level: 2, text: "Part two", id: "part-two" }
+}
+
+test "headings md leaves without an id still get one, and no h1 falls back to the file name" {
+    let p = Page.render("notes.md", "## 日本語\n\ntext\n")
+    assert p.title == "notes"
+    assert p.outline[0].text == "日本語"
+    assert !p.outline[0].id.is_empty()
+    assert p.html.contains("<h2 id=\"${p.outline[0].id}\">")
+}
+
+test "raw html in a doc is escaped" {
+    let p = Page.render("x.md", "# T\n\n<script>alert(1)</script>\n\n<h2 id=\"no\">no</h2>\n")
+    assert !p.html.contains("<script")
+    assert p.outline.len() == 1
+}
+
+test "walking the samples finds all six docs with their titles" {
+    provide { std.sys.Host } {
+        let docs = list_docs(sample_library()?)
+        assert docs.root == "docs"
+        assert ["${d.path}=${d.title}" for d in docs.docs] == [
+            "README.md=Pondlet",
+            "api.md=HTTP API",
+            "changelog.md=Changelog",
+            "configuration.md=Configuration",
+            "quickstart.md=Quickstart",
+            "guides/deploying.md=Running Pondlet as a service",
+        ]
+        assert docs.docs[5].folder == "guides"
+    }
+}
+
+test "search finds a body word in one doc, ignoring case, with its heading" {
+    provide { std.sys.Host } {
+        let lib = sample_library()?
+        for q in ["exponential", "EXPONENTIAL"] {
+            let found = search(lib, q)
+            assert found.results.len() == 1
+            assert found.results[0].path == "configuration.md"
+            assert found.results[0].anchor == "example"
+            assert found.results[0].snippet.contains("exponential")
+        }
+        assert search(lib, "configuration").results[0].path == "configuration.md"
+        assert search(lib, "  ").results.is_empty()
+        assert search(lib, "zzzz").results.is_empty()
+    }
+}
+
+test "snippets stay valid around multi-byte text" {
+    let body = std.text.repeat("é", 200)
+    let p = Page.render("x.md", "$body Needle $body")
+    let .Some(m) = p.find("needle") else {
+        assert false
+        return
+    }
+    assert m.snippet.contains("Needle")
+    assert p.find("É") is .Some(_)
+}
+
+test "creating, editing and removing a file are each detected and published" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blood-docs")?
+        defer dir.close_quiet()
+        let file = dir.join("note.md")?
+        let conn = http.ConnId { slot: 0, gen: 1 }
+        provide { http.SseHub.Memory(http.SseHubConfig {}), Viewer(Library.open(dir.path())?) } {
+            assert http.SseHub.subscribe(conn, CHANGES)
+            let _ = http.Ticker.on_tick(0)
+            assert http.SseHub.drain_pending().is_empty()
+
+            std.sys.write_text(file, "# One\n")?
+            expect_change("note.md")
+            std.sys.write_text(file, "# Two\n")?
+            expect_change("note.md")
+            assert http.call_exchange(http.TestReq.get("/api/docs")).body_text()?.contains("\"title\":\"Two\"")
+            std.sys.Fs.set_times(file, .Omit, .At { value: std.time.Timestamp { ns: 1_000_000_000 } })?
+            expect_change("note.md")
+            std.sys.Fs.remove(file)?
+            expect_change("note.md")
+
+            std.sys.write_text(dir.join("ignored.txt")?, "x")?
+            let _ = http.Ticker.on_tick(0)
+            assert http.SseHub.drain_pending().is_empty()
+        }
+    }
+}
+
+priv fn expect_change(path: str) needs { http.Ticker, http.SseHub } {
+    let _ = http.Ticker.on_tick(0)
+    let sent = http.SseHub.drain_pending()
+    assert sent.len() == 1
+    assert sent[0].frame.data == "{\"paths\":[\"$path\"]}"
+}
+
+test "paths outside the docs root are refused with a json 4xx" {
+    provide { std.sys.Host } {
+        provide { http.SseHub.None, Viewer(sample_library()?) } {
+            let server = http.TestServer.new()?
+            for bad in ["../docs/README.md", "guides/../README.md", "%2e%2e/x.md", "/etc/hosts.md", "/etc/passwd", "..", "", "README", "guides", "a%00.md"] {
+                let res = server.get("/api/doc?path=$bad")
+                assert res.status == 400
+                assert res.body_text()?.contains("bad_path")
+            }
+            assert server.get("/api/doc").status == 400
+            assert server.get("/api/doc?path=missing.md").status == 404
+            assert server.get("/nope").status == 404
+            assert server.get("/api/doc?path=guides/deploying.md").status == 200
+        }
+    }
+}
+
+test "a symbolic link out of the docs root is refused" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blood-docs")?
+        defer dir.close_quiet()
+        let root = std.path.resolve(dir.path())?
+        std.sys.Fs.make_dir_all("$root/docs")?
+        std.sys.write_text("$root/secret.md", "# Secret\n")?
+        std.sys.Fs.symlink("$root/secret.md", "$root/docs/link.md")?
+        assert (try read_page("$root/docs", "link.md")) is .Err(.Outside)
+    }
+}
+
+test "the page and the json api answer" {
+    provide { std.sys.Host } {
+        provide { http.SseHub.None, Viewer(sample_library()?) } {
+            let server = http.TestServer.new()?
+            let ui = server.get("/")
+            assert ui.header("content-type") == .Some("text/html; charset=utf-8")
+            assert ui.body_text()?.contains("id=\"search\"")
+            let found: SearchReply = std.json.decode(server.get("/api/search?q=on-failure%20so").body_text()?)?
+            assert found.results.len() == 1 && found.results[0].anchor == "tips"
+            let doc: DocReply = std.json.decode(server.get("/api/doc?path=README.md").body_text()?)?
+            assert doc.title == "Pondlet" && doc.outline.len() == 4
+            assert server.get("/api/events").header("content-type") == .Some("text/event-stream")
+        }
+    }
+}

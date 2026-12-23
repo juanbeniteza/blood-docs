@@ -1,0 +1,73 @@
+/// The docs folder: finding files, keeping them rendered, noticing edits, and refusing any path
+/// that is not a Markdown file inside the root.
+namespace blood_docs
+
+priv struct Entry { priv page: Page, priv stat: std.sys.Stat }
+
+pub struct Library {
+    /// The docs root with symbolic links resolved.
+    pub root: str,
+    priv entries: Vec<Entry>,
+}
+
+/// Opens the docs folder at `dir`; fails `NotDir` when it is something else.
+pub fn Library.open(dir: str) -> Library needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.path.resolve(dir)?
+    if std.sys.Fs.stat(root)?.kind != .Dir { fail std.sys.IoError { kind: .NotDir, path: root } }
+    let lib = Library { root, entries: [] }
+    let _ = lib.refresh()
+    lib
+}
+
+/// Walks the root and re-reads every file whose metadata changed. Returns the paths that were
+/// created, changed or removed since the last call.
+pub fn Library.refresh(mut lib: Library) -> Vec<str> needs { std.sys.Fs } {
+    let old: Map<str, Entry> = Map.new()
+    for e in std.mem.replace(mut lib.entries, []) {
+        old.insert(e.page.path.clone(), e.clone())
+    }
+    let changed: Vec<str> = []
+    let options = walk.Options { no_ignore: true, ..walk.Options.new([lib.root.clone()]) }
+    let files = walk.Walk.new(options)
+    while files.next() is .Some(found) {
+        if found.kind != .File || !is_doc_path(found.rel) { continue }
+        // A file that vanishes between the walk and here is simply not listed.
+        let .Ok(stat) = try std.sys.Fs.stat(found.path) else { continue }
+        if old.remove(found.rel) is .Some(e) {
+            if e.stat == stat {
+                lib.entries.push(e)
+                continue
+            }
+        }
+        let .Ok(bytes) = try std.sys.Fs.read(found.path) else { continue }
+        lib.entries.push(Entry { page: Page.render(found.rel, std.text.from_utf8_lossy(bytes)), stat })
+        changed.push(found.rel.clone())
+    }
+    for path in old.keys_view() { changed.push(path.clone()) }
+    lib.entries.sort_by { a, b => sort_key(a.page).cmp(sort_key(b.page)) }
+    changed
+}
+
+/// Orders the root folder first, and a folder's README before its other files.
+priv fn sort_key(p: Page) -> str {
+    let rank = if p.path.ends_with("README.md") { "0" } else { "1" }
+    "${p.folder}/$rank${p.path}"
+}
+
+/// Why a requested path was refused.
+@derive(Copy, std.Eq)
+pub enum Refused { BadPath, Outside, Missing }
+
+/// Whether `rel` looks like a relative path to a Markdown file.
+pub fn is_doc_path(rel: str) -> bool {
+    rel.ends_with(".md") && !std.path.is_abs(rel) && !rel.contains("..") && !rel.contains("\\") && !rel.contains("\0")
+}
+
+/// Reads and renders the doc at `rel` straight from disk.
+pub fn read_page(root: str, rel: str) -> Page needs { std.sys.Fs } fails { Refused } {
+    if !is_doc_path(rel) { fail .BadPath }
+    let path = try { std.path.resolve(std.path.join(root, rel))? } catch { std.sys.IoError { .. } => fail .Missing }
+    if !path.starts_with(if root == "/" { "/" } else { "$root/" }) { fail .Outside }
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail .Missing }
+    Page.render(rel, std.text.from_utf8_lossy(bytes))
+}
